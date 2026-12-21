@@ -1,0 +1,189 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cinzel", "Gowun Batang", Georgia, serif;
+  --font-dialogue: "Gowun Batang", "IBM Plex Sans KR", Georgia, serif;
+  --font-sans: "IBM Plex Sans KR", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-abyss: #070d1c;
+  --color-navy-deep: #0b1429;
+  --color-navy-mid: #101e3b;
+  --color-navy-soft: #16284c;
+  --color-gold-bright: #f2d593;
+  --color-gold-base: #c9a662;
+  --color-gold-dim: #7b663d;
+  --color-ivory: #f3ecd9;
+  --color-ivory-muted: #b7b19e;
+  --color-slate-ink: #8e9cb8;
+}
+
+@layer base {
+  html,
+  body {
+    min-height: 100%;
+    font-family: var(--font-sans);
+    background-color: #070d1c;
+    color: #f3ecd9;
+    overflow-x: hidden;
+  }
+
+  /* Subtle HD-2D woven grid & starlight parchment ambience */
+  body {
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(44, 72, 128, 0.42), transparent 65%),
+      radial-gradient(circle at 15% 85%, rgba(201, 166, 98, 0.08), transparent 45%),
+      radial-gradient(circle at 85% 20%, rgba(92, 130, 198, 0.10), transparent 40%),
+      linear-gradient(180deg, #091124 0%, #070d1c 55%, #050914 100%);
+    background-attachment: fixed;
+  }
+}
+
+/* Fine dot/grid texture overlay matching HD-2D menu craft */
+.jrpg-texture {
+  background-image:
+    radial-gradient(rgba(232, 214, 169, 0.045) 1px, transparent 1px),
+    linear-gradient(to right, rgba(201, 166, 98, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(201, 166, 98, 0.03) 1px, transparent 1px);
+  background-size: 16px 16px, 32px 32px, 32px 32px;
+}
+
+/* Double gold/ivory beveled panel border */
+.jrpg-window {
+  position: relative;
+  background: linear-gradient(160deg, rgba(19, 32, 62, 0.94) 0%, rgba(11, 20, 41, 0.96) 55%, rgba(9, 16, 34, 0.97) 100%);
+  border: 1.5px solid #c9a662;
+  box-shadow:
+    inset 0 0 0 3px rgba(9, 16, 34, 0.95),
+    inset 0 0 0 4px rgba(243, 236, 217, 0.28),
+    inset 0 18px 36px rgba(102, 140, 214, 0.06),
+    0 12px 32px rgba(2, 6, 16, 0.6);
+  border-radius: 6px;
+}
+
+/* Subtle recessed interior plate */
+.jrpg-recess {
+  background: linear-gradient(180deg, rgba(6, 12, 26, 0.85) 0%, rgba(10, 18, 38, 0.72) 100%);
+  border: 1px solid rgba(201, 166, 98, 0.28);
+  box-shadow: inset 0 2px 10px rgba(2, 5, 14, 0.65);
+  border-radius: 4px;
+}
+
+/* Custom RPG slider styling */
+input[type="range"].jrpg-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].jrpg-slider:focus-visible {
+  outline: 2px solid #f2d593;
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+input[type="range"].jrpg-slider::-webkit-slider-runnable-track {
+  height: 10px;
+  border-radius: 2px;
+  background: transparent;
+}
+
+input[type="range"].jrpg-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -2px;
+  background: linear-gradient(135deg, #fff5d6 0%, #c9a662 60%, #8c6e35 100%);
+  border: 1px solid #fff3cf;
+  transform: rotate(45deg);
+  box-shadow: 0 0 8px rgba(242, 213, 147, 0.45), 0 2px 4px rgba(0, 0, 0, 0.65);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms ease;
+}
+
+input[type="range"].jrpg-slider:hover::-webkit-slider-thumb {
+  transform: rotate(45deg) scale(1.14);
+  box-shadow: 0 0 12px rgba(242, 213, 147, 0.72), 0 2px 6px rgba(0, 0, 0, 0.7);
+}
+
+input[type="range"].jrpg-slider::-moz-range-track {
+  height: 10px;
+  border-radius: 2px;
+  background: transparent;
+}
+
+input[type="range"].jrpg-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 0;
+  background: linear-gradient(135deg, #fff5d6 0%, #c9a662 60%, #8c6e35 100%);
+  border: 1px solid #fff3cf;
+  transform: rotate(45deg);
+  box-shadow: 0 0 8px rgba(242, 213, 147, 0.45), 0 2px 4px rgba(0, 0, 0, 0.65);
+}
+
+/* JRPG cursor nudge animation on hover/active */
+@keyframes cursor-bob {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(3px);
+  }
+}
+
+.jrpg-cmd:hover .jrpg-cursor,
+.jrpg-cmd:focus-visible .jrpg-cursor,
+.jrpg-cmd[data-active="true"] .jrpg-cursor {
+  opacity: 1;
+  animation: cursor-bob 900ms ease-in-out infinite;
+}
+
+.jrpg-cursor {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+/* Caret blink for typing dialogue */
+@keyframes caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.jrpg-caret {
+  animation: caret-blink 900ms steps(1) infinite;
+}
+
+/* Respect reduced motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  .jrpg-cmd:hover .jrpg-cursor,
+  .jrpg-cmd:focus-visible .jrpg-cursor,
+  .jrpg-cmd[data-active="true"] .jrpg-cursor,
+  .jrpg-caret {
+    animation: none;
+  }
+}
+
+/* Subtle custom scrollbar for preset drawer */
+.jrpg-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.jrpg-scroll::-webkit-scrollbar-track {
+  background: rgba(7, 13, 28, 0.5);
+  border-radius: 3px;
+}
+.jrpg-scroll::-webkit-scrollbar-thumb {
+  background: rgba(201, 166, 98, 0.42);
+  border-radius: 3px;
+}
+.jrpg-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(201, 166, 98, 0.72);
+}

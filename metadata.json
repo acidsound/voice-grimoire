@@ -1,0 +1,6 @@
+{
+  "name": "VOICE GRIMOIRE - 보이스 스튜디오",
+  "description": "한국어 4화자 패러매트릭 TTS 웹앱 스튜디오. 2D 블렌드 패드, 프리셋 관리, 실시간 파형 시각화 및 WASM 드롭인 교체 어댑터를 갖춘 모던 JRPG 스타일 인터페이스.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
