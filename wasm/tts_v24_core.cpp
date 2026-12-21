@@ -5,7 +5,7 @@
 //   - Voiced-run ma3 F0 smoothing
 //   - Runtime sinusoidal Positional Encoding (4096 x 256)
 //   - Stateful BigVGAN-lite GTA ring-buffer vocoder (342.14 KB state, C=4 first chunk)
-//   - Guarded 40 ms half-cosine tail_fade + RMS / streaming soft-limiter normalization
+//   - Short acoustic tail, guarded half-cosine release, then silent PCM padding
 
 #include <math.h>
 #include <stddef.h>
@@ -126,6 +126,11 @@ static constexpr int PITCH_BINS = 72;
 static constexpr float BASE_HZ = 45.0f;
 static constexpr float STEPS_PER_OCTAVE = 18.0f;
 static constexpr int MAX_MEL_FRAMES = 4096;
+// Match the training alignments. Playback padding must never reach the pitch predictor.
+static constexpr int ACOUSTIC_TAIL = 3;
+static constexpr int QUESTION_ID = 5;
+static constexpr int YO_ID = 37;  // g2p.PHONEME_TO_ID["yo"]
+static constexpr int QUESTION_YO_MAX = 28;
 
 // Calibrated per-voice streaming fixed gains for v2.3+ma3 (target RMS 0.07)
 static float g_stream_gains[4] = {0.595046f, 0.552125f, 0.619087f, 1.057536f};
@@ -1145,10 +1150,9 @@ static bool g_initialized = false;
 struct ActiveUtterance {
     float* mel = nullptr;         // [MAX_MEL_FRAMES * 80]
     int total_frames = 0;
-    int last_dur = 16;
     int cursor = 0;
     int silence_sample = 0;
-    int total_samples = 0;
+    int total_samples = 0;       // Includes zero PCM emitted after closing the ring.
     int emitted_samples = 0;
     float stream_gain = 0.6f;
     float running_peak = 0.0f;
@@ -1164,12 +1168,10 @@ static int student_predict_mel(
     const int32_t* ids, int L,
     const float w_in[4],
     float duration_scale,
-    int tail_frames,
     bool use_ma3,
-    float* out_mel,      // [T, 80]
-    int& out_last_dur
+    float* out_mel       // [T, 80]
 ) {
-    if (L < 2 || L > 1024) return -1;
+    if (L < 3 || L > 1024 || ids[L - 1] != 4) return -1;
     // Normalize 4-speaker weights w = [w0, w1, w2, w3]
     float w[4];
     float wsum = 0.0f;
@@ -1218,11 +1220,13 @@ static int student_predict_mel(
         dur[t] = clampi(d, 1, 50);
     }
     if (dur[0] < 5) dur[0] = 5;
-    int min_tail = tail_frames > 12 ? tail_frames : 12;
-    if (dur[L - 1] < min_tail) dur[L - 1] = min_tail;
-    int last_id = ids[L >= 2 ? L - 2 : 0];
-    bool has_mark = (last_id == 1 || last_id == 2 || last_id == 5 || last_id == 6);
+    dur[L - 1] = ACOUSTIC_TAIL;
+    int last_id = ids[L - 2];
+    bool has_mark = (last_id == 1 || last_id == 2 || last_id == QUESTION_ID || last_id == 6);
     if (has_mark) dur[L - 2] = 0;
+    if (last_id == QUESTION_ID && ids[L - 3] == YO_ID && dur[L - 3] > QUESTION_YO_MAX) {
+        dur[L - 3] = QUESTION_YO_MAX;
+    }
 
     for (int t = 0; t < L; ++t) {
         T += dur[t];
@@ -1232,7 +1236,6 @@ static int student_predict_mel(
         g_scratch.restore(mark);
         return -2;
     }
-    out_last_dur = dur[L - 1];
 
     // 3. Expand encoder + build 24-dim context for PitchHead
     int32_t* index = g_scratch.alloc<int32_t>(static_cast<size_t>(T));
@@ -1448,7 +1451,7 @@ static int student_predict_mel(
 }
 
 // ---------------------------------------------------------------------------
-// Normalization & guarded 40 ms half-cosine tail_fade (exact port of tail_fade.py)
+// Normalize and fade only rendered audio. Appended PCM silence cannot change the gain.
 // ---------------------------------------------------------------------------
 static void normalize_rms_inplace(float* y, int n, float target_rms = 0.07f) {
     if (n <= 0 || target_rms <= 0.0f) return;
@@ -1507,7 +1510,8 @@ static void apply_tail_fade(float* y, int n, int silence_sample, float fade_ms =
     }
     int entry = silence_sample > last_active ? silence_sample : last_active;
     int dur = static_cast<int>(rintf(fade_ms * SR / 1000.0f));
-    if (n - entry < dur) return;
+    if (dur > n - entry) dur = n - entry;
+    if (dur < 2) return;
     for (int i = 0; i < dur; ++i) {
         float alpha = static_cast<float>(i) / static_cast<float>(dur - 1);
         y[entry + i] *= 0.5f + 0.5f * cosf(PI_F * alpha);
@@ -1701,7 +1705,8 @@ KTTS_EXPORT void ktts_set_stream_gains(float g0, float g1, float g2, float g3) {
     g_stream_gains[3] = g3;
 }
 
-// Start streaming utterance (single clause). Returns expected PCM samples or <0 on error.
+// tail_frames is the playback tail budget in hops, including the acoustic tail.
+// Returns the full sample count, including PCM padding, or <0 on error.
 KTTS_EXPORT int32_t ktts_start_utterance(
     const int32_t* ids, int32_t n_ids,
     const float* w4,
@@ -1709,10 +1714,12 @@ KTTS_EXPORT int32_t ktts_start_utterance(
     int32_t tail_frames,
     int32_t use_ma3
 ) {
-    if (!g_initialized || !ids || !w4 || n_ids < 2) return -1;
-    int last_dur = 16;
-    int T = student_predict_mel(ids, n_ids, w4, duration_scale, tail_frames, use_ma3 != 0, g_utt.mel, last_dur);
+    g_utt.active = false;
+    if (!g_initialized || !ids || !w4 || tail_frames > MAX_MEL_FRAMES) return -1;
+    const int pad = tail_frames > ACOUSTIC_TAIL ? tail_frames - ACOUSTIC_TAIL : 0;
+    int T = student_predict_mel(ids, n_ids, w4, duration_scale, use_ma3 != 0, g_utt.mel);
     if (T < 2) return T;
+    if (T + pad > MAX_MEL_FRAMES) return -2;
 
     float wsum = 0.0f;
     float w[4];
@@ -1724,10 +1731,9 @@ KTTS_EXPORT int32_t ktts_start_utterance(
     else { for (int i = 0; i < 4; ++i) w[i] /= wsum; }
 
     g_utt.total_frames = T;
-    g_utt.last_dur = last_dur;
     g_utt.cursor = 0;
-    g_utt.silence_sample = (T - last_dur) * HOP;
-    g_utt.total_samples = (T - 1) * HOP;
+    g_utt.silence_sample = (T - ACOUSTIC_TAIL) * HOP;
+    g_utt.total_samples = (T - 1 + pad) * HOP;
     g_utt.emitted_samples = 0;
     g_utt.stream_gain = w[0] * g_stream_gains[0] + w[1] * g_stream_gains[1] +
                         w[2] * g_stream_gains[2] + w[3] * g_stream_gains[3];
@@ -1740,10 +1746,16 @@ KTTS_EXPORT int32_t ktts_start_utterance(
 // Step streaming ring vocoder by `chunk_frames` mel frames (use 18 for first C=4 chunk, then 12).
 // Returns number of PCM samples written to `out_pcm`, or 0 when utterance is complete.
 KTTS_EXPORT int32_t ktts_step_chunk(int32_t chunk_frames, float* out_pcm, int32_t apply_stream_gain) {
-    if (!g_utt.active || !out_pcm) return 0;
+    if (!g_utt.active || !out_pcm || chunk_frames <= 0) return 0;
     if (g_ring.closed) {
-        g_utt.active = false;
-        return 0;
+        // Keep the flush chunk within its original bounds, even for a large tail budget.
+        const int remaining = g_utt.total_samples - g_utt.emitted_samples;
+        const int limit = (chunk_frames < 12 ? chunk_frames : 12) * HOP;
+        const int n = remaining < limit ? remaining : limit;
+        k_memset(out_pcm, 0, static_cast<size_t>(n) * sizeof(float));
+        g_utt.emitted_samples += n;
+        g_utt.active = g_utt.emitted_samples < g_utt.total_samples;
+        return n;
     }
     int rem = g_utt.total_frames - g_utt.cursor;
     int take = chunk_frames < rem ? chunk_frames : rem;
@@ -1768,10 +1780,8 @@ KTTS_EXPORT int32_t ktts_step_chunk(int32_t chunk_frames, float* out_pcm, int32_
             }
         }
     }
-    if (is_final) {
-        g_utt.active = false;
-    }
     g_utt.emitted_samples += n_out;
+    g_utt.active = g_utt.emitted_samples < g_utt.total_samples;
     return n_out;
 }
 
@@ -1788,7 +1798,10 @@ KTTS_EXPORT int32_t ktts_synthesize_offline(
     int32_t max_samples
 ) {
     int32_t total = ktts_start_utterance(ids, n_ids, w4, duration_scale, tail_frames, use_ma3);
-    if (total < 0 || total > max_samples) return -10;
+    if (!out_pcm || total < 0 || total > max_samples) {
+        g_utt.active = false;
+        return -10;
+    }
     int offset = 0;
     int first = 18; // C=4 + 14 lookahead
     while (g_utt.active) {
@@ -1797,8 +1810,9 @@ KTTS_EXPORT int32_t ktts_synthesize_offline(
         offset += n;
         if (n == 0 && !g_utt.active) break;
     }
-    if (do_norm) normalize_rms_inplace(out_pcm, offset, 0.07f);
-    if (do_tail_fade) apply_tail_fade(out_pcm, offset, g_utt.silence_sample, 40.0f);
+    const int rendered = (g_utt.total_frames - 1) * HOP;
+    if (do_norm) normalize_rms_inplace(out_pcm, rendered, 0.07f);
+    if (do_tail_fade) apply_tail_fade(out_pcm, rendered, g_utt.silence_sample, 40.0f);
     return offset;
 }
 
