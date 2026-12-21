@@ -11,6 +11,12 @@ import {
   synthesizeMockPcm,
   weightsMatch,
 } from './ttsCore';
+import {
+  g2pIds,
+  normalizeKoreanFrontend,
+  prepareV23Clauses,
+  punctuationIds,
+} from './koreanG2p';
 
 test('normalizeVoiceWeights normalizes positive vectors to unit sum', () => {
   const w = normalizeVoiceWeights([0.5, 0.5, 0.1, 0.2]);
@@ -109,4 +115,28 @@ test('encodeWavBytes produces valid RIFF/WAVE header for 24kHz mono PCM16', () =
   assert.equal(view.getUint32(24, true), 24000); // 24 kHz
   assert.equal(view.getUint16(34, true), 16); // 16-bit
   assert.equal(view.getUint32(40, true), pcm.length * 2);
+});
+
+test('koreanG2p normalizes dates/times/numbers and splits >75-token sentences', () => {
+  const norm = normalizeKoreanFrontend('2026-12-22 3:15에 3명, 3.5% 할인!');
+  assert.ok(norm.includes('이천이십육년'));
+  assert.ok(norm.includes('세시 십오분'));
+  assert.ok(norm.includes('세명'));
+  assert.ok(norm.includes('삼점오퍼센트'));
+
+  const qIds = punctuationIds('옷장 위에 둔 손전등 좀 내려 주실래요?');
+  assert.equal(qIds[0], 4);
+  assert.equal(qIds[qIds.length - 2], 5); // '?' -> slot 5
+  assert.equal(qIds[qIds.length - 1], 4);
+
+  const sIds = punctuationIds('창밖에 내리는 눈을 보세요.');
+  assert.equal(sIds[sIds.length - 2], 2); // '.' -> slot 2
+
+  const longRes = prepareV23Clauses(
+    '아침부터 비가 조금씩 내리는 바람에 야외에서 진행하려던 작은 음악회를 마을 회관으로 옮기게 되었습니다.'
+  );
+  assert.equal(longRes.clauses.length, 2);
+  assert.ok(longRes.clauses.every((c) => c.ids.length <= 75));
+
+  assert.ok(g2pIds('한국어 학교 국물 같이').length > 10);
 });

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ChevronDown, ChevronUp, Download, Play, Square } from 'lucide-react';
 import { SAMPLE_LINES, SPEAKERS, type VoicePreset } from '../data/voices';
 import { computeWeightedVoiceParams, preprocessKoreanText } from '../engine/ttsCore';
+import { defaultTTSEngine } from '../engine/ttsEngine';
 import { JrpgCornerFiligree } from './JrpgCornerFiligree';
 import { PortraitFrame } from './PortraitFrame';
 import { WaveformVisualizer } from './WaveformVisualizer';
@@ -62,6 +63,8 @@ export function DialogueWindow({
   const blendedHzLabel = `${Math.round(voiceProfile.baseFreqHz)} Hz`;
 
   const prep = preprocessKoreanText(text);
+  const enginePrep = defaultTTSEngine.preprocess(text);
+  const displayClauses = enginePrep.clauses.length > 0 ? enginePrep.clauses : prep.clauses;
   const fullChars = Array.from(text);
   const visibleCount =
     isPlaying && typingProgress < 1
@@ -156,7 +159,7 @@ export function DialogueWindow({
             )}
 
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#c9a662]/15 pt-2 text-[11px] text-[#8e9cb8]">
-              <span className="font-mono tabular-nums">{text.trim().length}자 · {prep.clauses.length}절</span>
+              <span className="font-mono tabular-nums">{text.trim().length}자 · {displayClauses.length}절</span>
               {lastMetrics ? (
                 <span data-testid="synthesis-metrics" className="font-mono tabular-nums text-[#c9a662]">
                   지연 {lastMetrics.latencyMs}ms · 합성 {lastMetrics.totalMs}ms · 길이 {lastMetrics.durationSec.toFixed(2)}s
@@ -256,9 +259,9 @@ export function DialogueWindow({
             </span>
           </div>
 
-          {prep.clauses.length > 0 ? (
+          {displayClauses.length > 0 ? (
             <ol className="flex flex-wrap gap-2">
-              {prep.clauses.map((clause, idx) => (
+              {displayClauses.map((clause, idx) => (
                 <li
                   key={`${idx}-${clause}`}
                   className="rounded-[3px] border border-[#c9a662]/30 bg-[#101e3b]/80 px-2.5 py-1.5 font-dialogue text-sm text-[#f3ecd9]"
@@ -275,7 +278,7 @@ export function DialogueWindow({
           )}
 
           <p className="border-t border-[#c9a662]/15 pt-2.5 leading-relaxed text-[#9aa6c1]">
-            {prep.note}
+            {enginePrep.note}
           </p>
         </div>
       )}

@@ -9,7 +9,7 @@ interface BlendPadProps {
 
 /**
  * Interactive 2D bilinear speaker blend pad.
- * Corner layout: TL=모험가(0), TR=학자(1), BL=안내자(2), BR=마법사(3).
+ * Corner layout: TL=모험가(0), TR=마법사(3), BL=안내자(2), BR=학자(1).
  */
 export function BlendPad({ weights, onChange }: BlendPadProps) {
   const padRef = useRef<HTMLDivElement | null>(null);

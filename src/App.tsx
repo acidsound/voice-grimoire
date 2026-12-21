@@ -57,7 +57,8 @@ export default function App() {
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const playbackRunIdRef = useRef<number>(0);
   const rafRef = useRef<number>(0);
 
   const normalizedWeights = useMemo(
@@ -88,21 +89,26 @@ export default function App() {
     }
   }, [customPresets]);
 
+  useEffect(() => {
+    defaultTTSEngine.warmup?.();
+  }, []);
+
   const stopPlayback = useCallback(() => {
+    playbackRunIdRef.current += 1;
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
     }
-    if (sourceRef.current) {
+    for (const src of activeSourcesRef.current) {
       try {
-        sourceRef.current.onended = null;
-        sourceRef.current.stop();
-        sourceRef.current.disconnect();
+        src.onended = null;
+        src.stop();
+        src.disconnect();
       } catch {
         // Ignore if already stopped
       }
-      sourceRef.current = null;
     }
+    activeSourcesRef.current.clear();
     setStatus('idle');
     setTypingProgress(1);
     setAnalyser(null);
@@ -177,15 +183,98 @@ export default function App() {
 
     setErrorMessage(null);
     stopPlayback();
+    const runId = playbackRunIdRef.current;
     setStatus('synthesizing');
+
+    // Prepare Web Audio graph up front so onChunk streams immediately at TTFA (C=4)
+    let ctx = audioCtxRef.current;
+    if (!ctx || ctx.state === 'closed') {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        ctx = new AudioCtx();
+        audioCtxRef.current = ctx;
+      }
+    }
+
+    let nextAnalyser: AnalyserNode | null = null;
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
+      nextAnalyser = ctx.createAnalyser();
+      nextAnalyser.fftSize = 256;
+      nextAnalyser.smoothingTimeConstant = 0.78;
+      nextAnalyser.connect(ctx.destination);
+      setAnalyser(nextAnalyser);
+    }
+
+    let nextPlayTime = 0;
+    let firstScheduledAt = 0;
+    let totalScheduledSec = 0;
+    let synthFinished = false;
+    let streamingStarted = false;
+
+    const startTypingLoop = () => {
+      const tick = () => {
+        if (playbackRunIdRef.current !== runId) return;
+        const estSec = Math.max(0.3, totalScheduledSec);
+        const elapsedSec = ctx ? Math.max(0, ctx.currentTime - firstScheduledAt) : 0;
+        const pct = synthFinished ? Math.min(1, elapsedSec / estSec) : Math.min(0.95, elapsedSec / Math.max(estSec, 0.8));
+        setTypingProgress(pct);
+        if (!synthFinished || activeSourcesRef.current.size > 0) {
+          rafRef.current = requestAnimationFrame(tick);
+        }
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    };
 
     try {
       const result = await defaultTTSEngine.synthesize({
         text: trimmed,
         weights: normalizedWeights,
         durationScale,
+        onChunk: (chunk) => {
+          if (playbackRunIdRef.current !== runId || !ctx || !nextAnalyser || chunk.length === 0) {
+            return;
+          }
+          const audioBuffer = ctx.createBuffer(1, chunk.length, defaultTTSEngine.sampleRate);
+          audioBuffer.getChannelData(0).set(chunk);
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuffer;
+          src.connect(nextAnalyser);
+
+          const now = ctx.currentTime;
+          if (!streamingStarted) {
+            streamingStarted = true;
+            nextPlayTime = now + 0.006;
+            firstScheduledAt = nextPlayTime;
+            setStatus('playing');
+            setTypingProgress(0);
+            startTypingLoop();
+          } else if (nextPlayTime < now) {
+            nextPlayTime = now + 0.002;
+          }
+
+          const startAt = nextPlayTime;
+          nextPlayTime += chunk.length / defaultTTSEngine.sampleRate;
+          totalScheduledSec += chunk.length / defaultTTSEngine.sampleRate;
+
+          activeSourcesRef.current.add(src);
+          src.onended = () => {
+            activeSourcesRef.current.delete(src);
+            if (playbackRunIdRef.current === runId && synthFinished && activeSourcesRef.current.size === 0) {
+              stopPlayback();
+            }
+          };
+          src.start(startAt);
+        },
       });
 
+      if (playbackRunIdRef.current !== runId) return;
+
+      synthFinished = true;
       const durationSec = result.pcm.length / defaultTTSEngine.sampleRate;
       setLastPcm(result.pcm);
       setLastMetrics({
@@ -194,64 +283,18 @@ export default function App() {
         durationSec,
       });
 
-      // Prepare Web Audio graph cleanly (handles headless / autoplay policies safely)
-      let ctx = audioCtxRef.current;
-      if (!ctx || ctx.state === 'closed') {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          ctx = new AudioCtx();
-          audioCtxRef.current = ctx;
-        }
-      }
-
-      if (ctx) {
-        if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => undefined);
-        }
-
-        const audioBuffer = ctx.createBuffer(1, result.pcm.length, defaultTTSEngine.sampleRate);
-        const channel = audioBuffer.getChannelData(0);
-        channel.set(result.pcm);
-
-        const source = ctx.createBufferSource();
-        source.buffer = audioBuffer;
-
-        const nextAnalyser = ctx.createAnalyser();
-        nextAnalyser.fftSize = 256;
-        nextAnalyser.smoothingTimeConstant = 0.78;
-
-        source.connect(nextAnalyser);
-        nextAnalyser.connect(ctx.destination);
-        sourceRef.current = source;
-        setAnalyser(nextAnalyser);
-
-        const playStartMs = performance.now();
-        const totalDurationMs = Math.max(300, durationSec * 1000);
-
-        source.onended = () => {
+      if (streamingStarted) {
+        if (activeSourcesRef.current.size === 0) {
           stopPlayback();
-        };
-
-        setStatus('playing');
-        setTypingProgress(0);
-        source.start();
-
-        const tick = () => {
-          const elapsed = performance.now() - playStartMs;
-          const pct = Math.min(1, elapsed / totalDurationMs);
-          setTypingProgress(pct);
-          if (pct < 1 && sourceRef.current) {
-            rafRef.current = requestAnimationFrame(tick);
-          }
-        };
-        rafRef.current = requestAnimationFrame(tick);
-      } else {
+        }
+      } else if (!ctx) {
         // Fallback timer-only typing preview if AudioContext is unavailable
         const playStartMs = performance.now();
         const totalDurationMs = Math.max(300, durationSec * 1000);
         setStatus('playing');
         setTypingProgress(0);
         const tick = () => {
+          if (playbackRunIdRef.current !== runId) return;
           const pct = Math.min(1, (performance.now() - playStartMs) / totalDurationMs);
           setTypingProgress(pct);
           if (pct < 1) {
@@ -261,10 +304,14 @@ export default function App() {
           }
         };
         rafRef.current = requestAnimationFrame(tick);
+      } else {
+        stopPlayback();
       }
     } catch (err) {
-      setStatus('idle');
-      setErrorMessage(err instanceof Error ? err.message : '음성 합성 중 오류가 발생했습니다.');
+      if (playbackRunIdRef.current === runId) {
+        setStatus('idle');
+        setErrorMessage(err instanceof Error ? err.message : '음성 합성 중 오류가 발생했습니다.');
+      }
     }
   }, [text, normalizedWeights, durationScale, stopPlayback]);
 
