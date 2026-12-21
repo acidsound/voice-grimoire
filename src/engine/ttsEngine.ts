@@ -16,6 +16,8 @@ export interface SynthesizeRequest {
   text: string;
   weights: Float32Array;
   durationScale: number;
+  pitchWeights?: Float32Array;
+  pitchSemitones?: number;
   onChunk?: (pcm: Float32Array) => void;
 }
 
@@ -84,6 +86,7 @@ const INLINE_WASM_WORKER_SOURCE = `
 let ex = null;
 let idsPtr = 0;
 let wPtr = 0;
+let pwPtr = 0;
 let chunkPtr = 0;
 const MAX_IDS = 1024;
 const CHUNK_CAP = 16384;
@@ -117,6 +120,7 @@ async function initEngine(wasmUrl, wasmBytes) {
 
   idsPtr = exports.ktts_alloc(MAX_IDS * 4);
   wPtr = exports.ktts_alloc(16);
+  pwPtr = exports.ktts_alloc(16);
   chunkPtr = exports.ktts_alloc(CHUNK_CAP * 4);
   ex = exports;
 
@@ -140,12 +144,21 @@ self.onmessage = async (ev) => {
       if (!ex) {
         await initEngine(msg.wasmUrl, msg.wasmBytes);
       }
-      const { id, clauses, weights, durationScale, tailFrames, firstC } = msg;
+      const { id, clauses, weights, durationScale, tailFrames, firstC, pitchWeights, pitchSemitones } = msg;
       const tStart = performance.now();
       let firstLatencyMs = -1;
       let totalSamples = 0;
 
       new Float32Array(ex.memory.buffer, wPtr, 4).set(weights);
+      if (typeof ex.ktts_set_pitch_control === 'function') {
+        const shift = typeof pitchSemitones === 'number' && Number.isFinite(pitchSemitones) ? pitchSemitones : 0;
+        if (pitchWeights && pitchWeights.length === 4) {
+          new Float32Array(ex.memory.buffer, pwPtr, 4).set(pitchWeights);
+          ex.ktts_set_pitch_control(pwPtr, shift);
+        } else {
+          ex.ktts_set_pitch_control(0, shift);
+        }
+      }
 
       for (let cIdx = 0; cIdx < clauses.length; cIdx++) {
         const ids = clauses[cIdx];
@@ -222,7 +235,7 @@ export class WasmTTSEngine implements TTSEngine {
   private nextJobId = 1;
   private jobs = new Map<number, PendingJob>();
 
-  constructor(wasmPath = './tts_v23_w8a32_simd128.wasm') {
+  constructor(wasmPath = './tts_v24_w8a32_simd128.wasm') {
     this.wasmPath = wasmPath;
   }
 
@@ -385,6 +398,15 @@ export class WasmTTSEngine implements TTSEngine {
         durationScale: clampedScale,
         tailFrames: 16,
         firstC: 4,
+        pitchWeights: req.pitchWeights
+          ? normalizeVoiceWeights([
+              req.pitchWeights[0],
+              req.pitchWeights[1],
+              req.pitchWeights[2],
+              req.pitchWeights[3],
+            ])
+          : null,
+        pitchSemitones: req.pitchSemitones ?? 0,
       });
     });
   }

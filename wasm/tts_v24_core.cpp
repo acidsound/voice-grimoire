@@ -1,7 +1,7 @@
-// Korean TTS v2.3 + BigVGAN-lite GTA — Pure C++17 Inference Core (Native + WASM SIMD128)
+// Korean TTS v2.4 + BigVGAN-lite GTA — Pure C++17 Inference Core (Native + WASM SIMD128)
 // Zero external dependencies, zero WASI imports, single-threaded SIMD128.
 // Implements:
-//   - Student v2.3 with 3-way 4-speaker linear interpolation (speaker_emb, voice_vec->FiLM, log-F0 mu/sd)
+//   - v2.4 gated residuals on post-tanh FiLM and embedding, independent pitch control
 //   - Voiced-run ma3 F0 smoothing
 //   - Runtime sinusoidal Positional Encoding (4096 x 256)
 //   - Stateful BigVGAN-lite GTA ring-buffer vocoder (342.14 KB state, C=4 first chunk)
@@ -1155,6 +1155,7 @@ struct ActiveUtterance {
     bool active = false;
 };
 static ActiveUtterance g_utt;
+#include "mix24.h"
 
 // ---------------------------------------------------------------------------
 // Student v2.3 forward -> mel [T, 80]
@@ -1184,6 +1185,7 @@ static int student_predict_mel(
 
     const size_t mark = g_scratch.mark();
 
+    const float* pw = g_pitch_override ? g_pitch_mix : w;
     // 1. Encoder: embedding(ids) + PE + 4 dilated ConvBlocks (1, 2, 4, 1)
     float* enc = g_scratch.alloc<float>(static_cast<size_t>(L) * D_MODEL);
     float* h = g_scratch.alloc<float>(static_cast<size_t>(L) * D_MODEL);
@@ -1283,7 +1285,7 @@ static int student_predict_mel(
         c[13] = (phone <= 6) ? 1.0f : 0.0f;
         c[14] = (phone >= 26 && phone <= 45) ? 1.0f : 0.0f;
         c[15] = (phone >= 46) ? 1.0f : 0.0f;
-        for (int s = 0; s < 4; ++s) c[16 + s] = w[s] * 2.0f;
+        for (int s = 0; s < 4; ++s) c[16 + s] = pw[s] * 2.0f;
         float p_scale = 0.25f + end_v * 1.75f;
         for (int m = 0; m < 4; ++m) c[20 + m] = (last_id == MARKS[m]) ? p_scale : 0.0f;
     }
@@ -1333,12 +1335,11 @@ static int student_predict_mel(
         k_memcpy(z, z_sm, static_cast<size_t>(T) * sizeof(float));
     }
 
-    // 6. Three-way simultaneous 4-speaker linear interpolation:
-    //    (1) speaker_embedding  (2) voice_vector -> voice_encoder -> tanh -> FiLM  (3) log-F0 mu/sd
+    // 6. Voice embedding and pitch controls. Retain legacy FiLM for exact single-speaker parity.
     float mu = 0.0f, sd = 0.0f;
     for (int s = 0; s < 4; ++s) {
-        mu += w[s] * g_student.means[s];
-        sd += w[s] * g_student.stds[s];
+        mu += pw[s] * g_student.means[s];
+        sd += pw[s] * g_student.stds[s];
     }
 
     float spk_vec[D_MODEL];
@@ -1359,6 +1360,9 @@ static int student_predict_mel(
         cond[c] = tanhf(dot_f32(v_mix, g_student.voice_enc_w + static_cast<size_t>(c) * 224, 224) + g_student.voice_enc_b[c]);
     }
 
+    bool mixed = w[0]<1.f && w[1]<1.f && w[2]<1.f && w[3]<1.f;
+    float film_mix[2048], detail[80];
+    if (mixed) adapt_mix24(w,spk_vec,film_mix,detail);
     // 7. PitchCondition + Decoder input
     float* dec = g_scratch.alloc<float>(static_cast<size_t>(T) * D_MODEL);
     float* dec_h = g_scratch.alloc<float>(static_cast<size_t>(T) * D_MODEL);
@@ -1367,7 +1371,7 @@ static int student_predict_mel(
     const float scale_oct = STEPS_PER_OCTAVE / logf(2.0f);
 
     for (int t = 0; t < T; ++t) {
-        float loghz = mu + z[t] * sd;
+        float loghz = mu + z[t] * sd + g_pitch_offset;
         float loc = clampf((loghz - log_base_hz) * scale_oct, 0.0f, static_cast<float>(PITCH_BINS) - 1.001f);
         int idx = static_cast<int>(loc);
         float alpha = loc - static_cast<float>(idx);
@@ -1377,6 +1381,7 @@ static int student_predict_mel(
         float v = uv[t];
         for (int m = 0; m < N_MELS; ++m) pb[m] = (e0[m] + alpha * (e1[m] - e0[m])) * v;
 
+        if (mixed) for(int c=0;c<80;++c) pb[c]*=detail[c];
         float u = clampf(z[t], -3.0f, 3.0f);
         float basis[9] = {
             v,
@@ -1405,7 +1410,7 @@ static int student_predict_mel(
     for (int l = 0; l < 4; ++l) {
         const ConvBlockW& blk = g_student.decoder[l];
         for (int c = 0; c < 512; ++c) {
-            film_out[c] = dot_f32(cond, g_student.film_w[l] + static_cast<size_t>(c) * 64, 64) + g_student.film_b[l][c];
+            film_out[c] = mixed ? film_mix[l*512+c] : dot_f32(cond, g_student.film_w[l] + static_cast<size_t>(c) * 64, 64) + g_student.film_b[l][c];
         }
         const float* gain = film_out;
         const float* shift = film_out + D_MODEL;
@@ -1521,7 +1526,7 @@ KTTS_EXPORT uint8_t* ktts_alloc(uint32_t bytes) {
 
 KTTS_EXPORT int32_t ktts_init(const uint8_t* bin, uint32_t bin_size) {
     if (g_initialized) return 0;
-    if (!bin || bin_size != KTTS_BIN_SIZE) return -1;
+    if (!bin || bin_size != KTTS_BIN_SIZE + MIX_BYTES) return -1;
     // Verify magic "KTTSV23W"
     static const char MAGIC[8] = {'K', 'T', 'T', 'S', 'V', '2', '3', 'W'};
     for (int i = 0; i < 8; ++i) {
@@ -1684,6 +1689,7 @@ KTTS_EXPORT int32_t ktts_init(const uint8_t* bin, uint32_t bin_size) {
     g_ring.init(&g_vocoder);
     g_scratch.init(24u * 1024u * 1024u);
     g_utt.mel = static_cast<float*>(k_alloc_perm(static_cast<size_t>(MAX_MEL_FRAMES) * N_MELS * sizeof(float)));
+    if (!init_mix24(bin+KTTS_BIN_SIZE)) return -24;
     g_initialized = true;
     return 0;
 }
