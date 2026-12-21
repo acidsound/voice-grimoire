@@ -16,8 +16,8 @@ sys.path.insert(0, str(CXX.parent))
 from build_wasm import make_custom_section
 
 SRC = HERE / "wasm/tts_v24_core.cpp"
-# Keep prior pilot and short_tail binaries intact under their own directories.
-OUT = SRC.parent / "tail_guard"
+# Keep prior pilot, short_tail, and tail_guard binaries intact under their own directories.
+OUT = SRC.parent / "tail_aligned"
 SDK = ROOT / ".cache/wasi-sdk/wasi-sdk-35.0-x86_64-windows"
 SYS = SDK / "share/wasi-sysroot"
 CORE = OUT / "tts_v24_code_only.wasm"
@@ -26,7 +26,7 @@ RESULT = OUT / "tts_v24_w8a32_simd128.wasm"
 
 def compile_core():
     runtime = next((SDK / "lib/clang").glob("*/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a"))
-    dest = HERE / "tmp/tail_guard.wasm"
+    dest = HERE / "tmp/tail_aligned.wasm"
     cmd = [
         str(SDK / "bin/clang++.exe"),
         "--target=wasm32-wasip1",

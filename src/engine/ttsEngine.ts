@@ -235,7 +235,7 @@ export class WasmTTSEngine implements TTSEngine {
   private nextJobId = 1;
   private jobs = new Map<number, PendingJob>();
 
-  constructor(wasmPath = './tts_v24_w8a32_simd128.wasm') {
+  constructor(wasmPath = './tts_v24_w8a32_simd128.wasm?v=24.3') {
     this.wasmPath = wasmPath;
   }
 

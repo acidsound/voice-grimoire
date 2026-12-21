@@ -126,12 +126,20 @@ static constexpr int PITCH_BINS = 72;
 static constexpr float BASE_HZ = 45.0f;
 static constexpr float STEPS_PER_OCTAVE = 18.0f;
 static constexpr int MAX_MEL_FRAMES = 4096;
-// Preserve the model's predicted acoustic tail within [8, 12] frames and keep clause-final comma pauses (<= 8).
-static constexpr int ACOUSTIC_TAIL_MIN = 8;
-static constexpr int ACOUSTIC_TAIL_MAX = 12;
+// Match aligned.npz's bimodal training alignments:
+// - Long final 'yo' (>=20) or 'a' (>=16 with short predicted sil <=4) absorb release inside the vowel
+//   (training sil median 2-3 frames): use tail=5 + monotonic trailing uv.
+// - Short final 'yo' (<20): use tail=12 + monotonic trailing uv.
+// - All other endings (eo, ae, i, e, ya, short/exclamatory a, codas, commas) were trained with
+//   sil = 16-22 frames where the decoder emits the final syllable into <sil>: use tail=[16, 20].
+static constexpr int LONG_VOWEL_TAIL = 5;
+static constexpr int SHORT_YO_TAIL = 12;
+static constexpr int FULL_TAIL_MIN = 16;
+static constexpr int FULL_TAIL_MAX = 20;
 static constexpr int COMMA_ID = 1;
 static constexpr int COMMA_TAIL_MAX = 8;
 static constexpr int QUESTION_ID = 5;
+static constexpr int A_ID = 25;   // g2p.PHONEME_TO_ID["a"]
 static constexpr int YO_ID = 37;  // g2p.PHONEME_TO_ID["yo"]
 static constexpr int QUESTION_YO_MAX = 28;
 
@@ -1224,7 +1232,7 @@ static int student_predict_mel(
         dur[t] = clampi(d, 1, 50);
     }
     if (dur[0] < 5) dur[0] = 5;
-    dur[L - 1] = clampi(dur[L - 1], ACOUSTIC_TAIL_MIN, ACOUSTIC_TAIL_MAX);
+    const int raw_sil = dur[L - 1];
     int last_id = ids[L - 2];
     bool is_terminal_mark = (last_id == 2 || last_id == QUESTION_ID || last_id == 6);
     bool has_mark = (last_id == COMMA_ID || is_terminal_mark);
@@ -1235,6 +1243,20 @@ static int student_predict_mel(
     }
     if (last_id == QUESTION_ID && ids[L - 3] == YO_ID && dur[L - 3] > QUESTION_YO_MAX) {
         dur[L - 3] = QUESTION_YO_MAX;
+    }
+    const int last_phone_idx = L - 2 - (has_mark ? 1 : 0);
+    const int lp_id = ids[last_phone_idx];
+    const int lp_dur = dur[last_phone_idx];
+    bool mono_uv = false;
+    if ((lp_id == YO_ID && lp_dur >= 20) || (lp_id == A_ID && lp_dur >= 16 && raw_sil <= 4)) {
+        dur[L - 1] = LONG_VOWEL_TAIL;
+        mono_uv = true;
+    } else if (lp_id == YO_ID) {
+        dur[L - 1] = SHORT_YO_TAIL;
+        mono_uv = true;
+    } else {
+        dur[L - 1] = clampi(raw_sil, FULL_TAIL_MIN, FULL_TAIL_MAX);
+        mono_uv = false;
     }
     if (out_ac_tail) *out_ac_tail = dur[L - 1];
 
@@ -1326,9 +1348,11 @@ static int student_predict_mel(
         float logit = dot_f32(xt, g_student.ph_read_w + PITCH_WIDTH, PITCH_WIDTH) + g_student.ph_read_b[1];
         uv[t] = sigmoid_f(1.4f * logit);
     }
-    // Enforce monotonic non-increasing voicing inside trailing pause/silence to prevent spurious voiced rebounds.
-    for (int t = speech_end; t < T; ++t) {
-        if (t > 0 && uv[t] > uv[t - 1]) uv[t] = uv[t - 1];
+    // Enforce monotonic non-increasing voicing inside trailing silence only for short-sil 'yo'/'a' endings.
+    if (mono_uv) {
+        for (int t = speech_end; t < T; ++t) {
+            if (t > 0 && uv[t] > uv[t - 1]) uv[t] = uv[t - 1];
+        }
     }
 
     // 5. Voiced-run ma3 F0 smoothing (exact match to filters.py)
@@ -1730,7 +1754,7 @@ KTTS_EXPORT int32_t ktts_start_utterance(
 ) {
     g_utt.active = false;
     if (!g_initialized || !ids || !w4 || tail_frames > MAX_MEL_FRAMES) return -1;
-    int ac_tail = ACOUSTIC_TAIL_MIN;
+    int ac_tail = FULL_TAIL_MIN;
     int T = student_predict_mel(ids, n_ids, w4, duration_scale, use_ma3 != 0, g_utt.mel, &ac_tail);
     if (T < 2) return T;
     const int pad = tail_frames > ac_tail ? tail_frames - ac_tail : 0;
