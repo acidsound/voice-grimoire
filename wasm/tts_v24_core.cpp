@@ -126,8 +126,11 @@ static constexpr int PITCH_BINS = 72;
 static constexpr float BASE_HZ = 45.0f;
 static constexpr float STEPS_PER_OCTAVE = 18.0f;
 static constexpr int MAX_MEL_FRAMES = 4096;
-// Match the training alignments. Playback padding must never reach the pitch predictor.
-static constexpr int ACOUSTIC_TAIL = 3;
+// Preserve the model's predicted acoustic tail within [8, 12] frames and keep clause-final comma pauses (<= 8).
+static constexpr int ACOUSTIC_TAIL_MIN = 8;
+static constexpr int ACOUSTIC_TAIL_MAX = 12;
+static constexpr int COMMA_ID = 1;
+static constexpr int COMMA_TAIL_MAX = 8;
 static constexpr int QUESTION_ID = 5;
 static constexpr int YO_ID = 37;  // g2p.PHONEME_TO_ID["yo"]
 static constexpr int QUESTION_YO_MAX = 28;
@@ -1169,7 +1172,8 @@ static int student_predict_mel(
     const float w_in[4],
     float duration_scale,
     bool use_ma3,
-    float* out_mel       // [T, 80]
+    float* out_mel,      // [T, 80]
+    int* out_ac_tail = nullptr
 ) {
     if (L < 3 || L > 1024 || ids[L - 1] != 4) return -1;
     // Normalize 4-speaker weights w = [w0, w1, w2, w3]
@@ -1220,13 +1224,19 @@ static int student_predict_mel(
         dur[t] = clampi(d, 1, 50);
     }
     if (dur[0] < 5) dur[0] = 5;
-    dur[L - 1] = ACOUSTIC_TAIL;
+    dur[L - 1] = clampi(dur[L - 1], ACOUSTIC_TAIL_MIN, ACOUSTIC_TAIL_MAX);
     int last_id = ids[L - 2];
-    bool has_mark = (last_id == 1 || last_id == 2 || last_id == QUESTION_ID || last_id == 6);
-    if (has_mark) dur[L - 2] = 0;
+    bool is_terminal_mark = (last_id == 2 || last_id == QUESTION_ID || last_id == 6);
+    bool has_mark = (last_id == COMMA_ID || is_terminal_mark);
+    if (is_terminal_mark) {
+        dur[L - 2] = 0;
+    } else if (last_id == COMMA_ID && dur[L - 2] > COMMA_TAIL_MAX) {
+        dur[L - 2] = COMMA_TAIL_MAX;
+    }
     if (last_id == QUESTION_ID && ids[L - 3] == YO_ID && dur[L - 3] > QUESTION_YO_MAX) {
         dur[L - 3] = QUESTION_YO_MAX;
     }
+    if (out_ac_tail) *out_ac_tail = dur[L - 1];
 
     for (int t = 0; t < L; ++t) {
         T += dur[t];
@@ -1315,6 +1325,10 @@ static int student_predict_mel(
         z[t] = dot_f32(xt, g_student.ph_read_w, PITCH_WIDTH) + g_student.ph_read_b[0];
         float logit = dot_f32(xt, g_student.ph_read_w + PITCH_WIDTH, PITCH_WIDTH) + g_student.ph_read_b[1];
         uv[t] = sigmoid_f(1.4f * logit);
+    }
+    // Enforce monotonic non-increasing voicing inside trailing pause/silence to prevent spurious voiced rebounds.
+    for (int t = speech_end; t < T; ++t) {
+        if (t > 0 && uv[t] > uv[t - 1]) uv[t] = uv[t - 1];
     }
 
     // 5. Voiced-run ma3 F0 smoothing (exact match to filters.py)
@@ -1716,9 +1730,10 @@ KTTS_EXPORT int32_t ktts_start_utterance(
 ) {
     g_utt.active = false;
     if (!g_initialized || !ids || !w4 || tail_frames > MAX_MEL_FRAMES) return -1;
-    const int pad = tail_frames > ACOUSTIC_TAIL ? tail_frames - ACOUSTIC_TAIL : 0;
-    int T = student_predict_mel(ids, n_ids, w4, duration_scale, use_ma3 != 0, g_utt.mel);
+    int ac_tail = ACOUSTIC_TAIL_MIN;
+    int T = student_predict_mel(ids, n_ids, w4, duration_scale, use_ma3 != 0, g_utt.mel, &ac_tail);
     if (T < 2) return T;
+    const int pad = tail_frames > ac_tail ? tail_frames - ac_tail : 0;
     if (T + pad > MAX_MEL_FRAMES) return -2;
 
     float wsum = 0.0f;
@@ -1732,7 +1747,7 @@ KTTS_EXPORT int32_t ktts_start_utterance(
 
     g_utt.total_frames = T;
     g_utt.cursor = 0;
-    g_utt.silence_sample = (T - ACOUSTIC_TAIL) * HOP;
+    g_utt.silence_sample = (T - ac_tail) * HOP;
     g_utt.total_samples = (T - 1 + pad) * HOP;
     g_utt.emitted_samples = 0;
     g_utt.stream_gain = w[0] * g_stream_gains[0] + w[1] * g_stream_gains[1] +
